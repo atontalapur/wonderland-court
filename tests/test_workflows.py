@@ -6,7 +6,6 @@ import re
 from pathlib import Path
 from typing import Any
 
-import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -39,10 +38,5 @@ def test_pages_build_pins_checkout_and_setup_uv() -> None:
     assert not [use for use in unpinned if use.startswith(("actions/checkout@", "astral-sh/"))]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="SECURITY_REVIEW.md F4: setup-node, upload-pages-artifact and deploy-pages are still "
-    "on version tags. Their commit SHAs have to be looked up on GitHub.",
-)
 def test_every_action_is_pinned_to_a_commit() -> None:
     assert {path.name: _unpinned(path) for path in WORKFLOW_FILES if _unpinned(path)} == {}
