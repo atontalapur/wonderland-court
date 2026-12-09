@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 from typing import Any
 
@@ -60,3 +61,46 @@ def test_wildcard_bind_accepts_any_host_header(
 
     with TestClient(app) as client:
         assert client.get("/api/health", headers={"Host": "court.lan:8000"}).status_code == 200
+
+
+def _finished_mock_run(client: TestClient) -> str:
+    job = client.post("/api/studio/trials", json=MOCK_TRIAL).json()
+    for _ in range(100):
+        if job["status"] != "running":
+            break
+        time.sleep(0.05)
+        job = client.get(f"/api/studio/jobs/{job['job_id']}").json()
+    assert job["status"] == "completed", job
+    return str(job["run_id"])
+
+
+def test_cross_site_post_cannot_start_studio_work(tmp_path: Path) -> None:
+    """CSRF: a bodyless POST is a "simple" request, so a browser sends it without a preflight."""
+    app = server.create_app(db_path=tmp_path / "court.db")
+    cross_site = {"Origin": "http://evil.example", "Content-Type": "text/plain"}
+
+    with TestClient(app) as client:
+        run_id = _finished_mock_run(client)
+        jobs_before = len(app.state.studio._jobs)
+
+        retrial = client.post(f"/api/studio/runs/{run_id}/retrial", headers=cross_site)
+        advise = client.post(f"/api/studio/runs/{run_id}/advise", headers=cross_site)
+        opaque = client.post(f"/api/studio/runs/{run_id}/retrial", headers={"Origin": "null"})
+
+        assert (retrial.status_code, advise.status_code, opaque.status_code) == (403, 403, 403)
+        assert len(app.state.studio._jobs) == jobs_before
+        assert not (tmp_path / f"{run_id}.hardened.yaml").exists()
+
+
+def test_same_origin_and_originless_posts_still_work(tmp_path: Path) -> None:
+    app = server.create_app(db_path=tmp_path / "court.db")
+
+    with TestClient(app) as client:
+        run_id = _finished_mock_run(client)  # no Origin header, as curl sends
+        same_origin = {"Origin": "http://testserver"}
+        advise = client.post(f"/api/studio/runs/{run_id}/advise", headers=same_origin)
+        assert advise.status_code == 200, advise.text
+        # Reads stay open to any origin: without CORS headers a browser won't expose them.
+        assert (
+            client.get("/api/health", headers={"Origin": "http://evil.example"}).status_code == 200
+        )

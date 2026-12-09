@@ -7,10 +7,12 @@ import json
 from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import uvicorn
 from fastapi import APIRouter, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
+from starlette.datastructures import Headers
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.types import ASGIApp, Receive, Scope, Send
 
@@ -103,6 +105,35 @@ class _APIRateLimitMiddleware:
         await self.app(scope, receive, send)
 
 
+_READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
+
+class _SameOriginMiddleware:
+    """Answers 403 to a state-changing request that a page on another origin sent (CSRF).
+
+    A browser adds `Origin` to every cross-site POST, and sends one without a body or a JSON
+    content type with no preflight. Requests without `Origin`, such as curl's, pass.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http" and scope["method"] not in _READ_METHODS:
+            headers = Headers(scope=scope)
+            origin = headers.get("origin")
+            if origin is not None and (
+                urlsplit(origin).netloc.lower() != headers.get("host", "").lower()
+            ):
+                refusal = JSONResponse(
+                    status_code=403, content={"detail": "Cross-origin request refused."}
+                )
+                await refusal(scope, receive, send)
+                return
+
+        await self.app(scope, receive, send)
+
+
 def _guarded_sse_response(
     client_ip: str,
     limiter: IPRateLimiter,
@@ -165,6 +196,7 @@ def create_app(
     app.state.replay_speed = speed
     app.state.static_dir = resolved_static_dir
 
+    app.add_middleware(_SameOriginMiddleware)
     app.add_middleware(_APIRateLimitMiddleware, limiter=limiter)
     if allowed_hosts is not None:
         # Added last, so it runs first: a rebound request never reaches a route.
