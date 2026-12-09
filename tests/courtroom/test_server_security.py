@@ -63,13 +63,17 @@ def test_wildcard_bind_accepts_any_host_header(
         assert client.get("/api/health", headers={"Host": "court.lan:8000"}).status_code == 200
 
 
-def _finished_mock_run(client: TestClient) -> str:
-    job = client.post("/api/studio/trials", json=MOCK_TRIAL).json()
+def _wait_for_job(client: TestClient, job: dict[str, Any]) -> dict[str, Any]:
     for _ in range(100):
         if job["status"] != "running":
             break
         time.sleep(0.05)
         job = client.get(f"/api/studio/jobs/{job['job_id']}").json()
+    return job
+
+
+def _finished_mock_run(client: TestClient) -> str:
+    job = _wait_for_job(client, client.post("/api/studio/trials", json=MOCK_TRIAL).json())
     assert job["status"] == "completed", job
     return str(job["run_id"])
 
@@ -104,3 +108,21 @@ def test_same_origin_and_originless_posts_still_work(tmp_path: Path) -> None:
         assert (
             client.get("/api/health", headers={"Origin": "http://evil.example"}).status_code == 200
         )
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="SECURITY_REVIEW.md F3: the studio API has no authentication. Open until the owner "
+    "picks an auth design for binds other than loopback.",
+)
+def test_network_bind_requires_credentials_for_the_studio(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """`court serve --host 0.0.0.0` lets anyone on the network start trials."""
+    app = _served_app(monkeypatch, tmp_path, "0.0.0.0")
+
+    with TestClient(app) as client:
+        started = client.post("/api/studio/trials", json=MOCK_TRIAL)
+        if started.status_code == 200:
+            _wait_for_job(client, started.json())  # the client can't close on a running job
+        assert started.status_code in (401, 403)
