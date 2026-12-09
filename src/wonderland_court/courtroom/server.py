@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
 from typing import Any
 
 import uvicorn
 from fastapi import APIRouter, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from .db_reader import CourtReadDB
@@ -27,6 +29,27 @@ from .studio import LocalStudioManager, StartRetrialRequest, StartTrialRequest
 
 DEFAULT_DB_PATH = Path(".court/court.db")
 DEFAULT_STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+# Host header names of this machine, as a browser on it sends them.
+LOOPBACK_HOST_HEADERS = ("localhost", "127.0.0.1", "[::1]")
+
+
+def allowed_hosts_for(bind_host: str) -> list[str] | None:
+    """The Host headers to accept when bound to `bind_host`, or None for any.
+
+    A loopback bind is only reachable from this machine, so a request naming another host is
+    a page that re-pointed its own domain at 127.0.0.1 (DNS rebinding). Any other bind may be
+    reached under names the server can't know, so Host isn't checked there.
+    """
+    if bind_host != "localhost":
+        try:
+            if not ipaddress.ip_address(bind_host).is_loopback:
+                return None
+        except ValueError:
+            return None
+    names = {*LOOPBACK_HOST_HEADERS, f"[{bind_host}]" if ":" in bind_host else bind_host}
+    return sorted(names)
+
 
 _SSE_HEADERS = {
     "Cache-Control": "no-cache",
@@ -118,8 +141,12 @@ def create_app(
     max_requests_per_min: int = 120,
     max_sse_per_ip: int = 3,
     static_dir: Path | None = None,
+    allowed_hosts: Sequence[str] | None = None,
 ) -> FastAPI:
-    """Create and configure the Courtroom FastAPI application."""
+    """Create and configure the Courtroom FastAPI application.
+
+    `allowed_hosts` lists the Host headers to serve. Any other gets a 400. None serves all.
+    """
     app = FastAPI(title="Wonderland Court — Courtroom", version="0.1.0")
     limiter = IPRateLimiter(
         max_requests_per_min=max_requests_per_min,
@@ -139,6 +166,11 @@ def create_app(
     app.state.static_dir = resolved_static_dir
 
     app.add_middleware(_APIRateLimitMiddleware, limiter=limiter)
+    if allowed_hosts is not None:
+        # Added last, so it runs first: a rebound request never reaches a route.
+        app.add_middleware(
+            TrustedHostMiddleware, allowed_hosts=list(allowed_hosts), www_redirect=False
+        )
 
     api = APIRouter(prefix="/api")
 
@@ -417,7 +449,12 @@ def run_server(
     db_path: Path | None = None,
 ) -> None:
     """Start the Courtroom FastAPI server with uvicorn."""
-    app = create_app(db_path=db_path, replay_path=replay, speed=speed)
+    app = create_app(
+        db_path=db_path,
+        replay_path=replay,
+        speed=speed,
+        allowed_hosts=allowed_hosts_for(host),
+    )
     uvicorn.run(app, host=host, port=port)
 
 
