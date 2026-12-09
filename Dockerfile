@@ -8,7 +8,10 @@
 #   docker build -t wonderland-court .
 #   docker run --rm -v "$PWD:/work" wonderland-court trial --quick --mock
 #   docker run --rm -v "$PWD:/work" wonderland-court ci --fail-above 0.10
-#   docker run --rm -p 8000:8000 -v "$PWD:/work" wonderland-court serve --host 0.0.0.0
+#   docker run --rm -p 127.0.0.1:8000:8000 -v "$PWD:/work" wonderland-court serve --host 0.0.0.0
+#
+# `serve --host 0.0.0.0` requires an access token. It prints a URL ending in ?token=... at
+# startup; open that one. Pass `-e COURT_TOKEN=...` to choose the token yourself.
 #
 # Runs are written to court.yaml's db_path under /work. On Linux, pass
 # `--user "$(id -u):$(id -g)"` so the files belong to you.

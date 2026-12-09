@@ -89,6 +89,8 @@ docker build -t wonderland-court .
 docker run --rm -v "$PWD:/work" wonderland-court ci --fail-above 0.10
 ```
 
+`court serve` binds to `127.0.0.1` and needs no login there. On any other bind, such as `--host 0.0.0.0` in Docker, it requires an access token: open the `?token=...` URL it prints at startup, or send `Authorization: Bearer <token>`. Set `COURT_TOKEN` to choose the token. `python:` targets can only be started from the CLI, never from the dashboard.
+
 ## How Wonderland Court compares
 
 | Tool | Focus | Defense tournament | Utility cost | Verified fix |
