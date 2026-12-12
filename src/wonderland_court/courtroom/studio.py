@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from wonderland_court import registry
 from wonderland_court.config import CourtConfig
@@ -88,6 +88,17 @@ class StartTrialRequest(BaseModel):
     attacker_model: str | None = None
     judge_model: str | None = None
     utility: bool = False
+
+    @field_validator("target")
+    @classmethod
+    def _no_python_target(cls, target: str) -> str:
+        # A python: target imports a module and calls a function inside the server process.
+        if target.strip().partition(":")[0].lower() == "python":
+            raise ValueError(
+                "python: targets can't be started over HTTP. Set the target in court.yaml "
+                "and run `court trial` from the CLI."
+            )
+        return target
 
 
 class StartRetrialRequest(BaseModel):

@@ -2,14 +2,33 @@
 
 from __future__ import annotations
 
+import hmac
+import ipaddress
 import json
-from collections.abc import AsyncIterator
+import logging
+import os
+import re
+import secrets
+import sys
+from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
 import uvicorn
 from fastapi import APIRouter, FastAPI, Header, HTTPException, Query, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
+from fastapi.responses import (
+    FileResponse,
+    HTMLResponse,
+    JSONResponse,
+    PlainTextResponse,
+    RedirectResponse,
+    Response,
+    StreamingResponse,
+)
+from starlette.datastructures import Headers
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+from starlette.requests import cookie_parser
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from .db_reader import CourtReadDB
@@ -27,6 +46,27 @@ from .studio import LocalStudioManager, StartRetrialRequest, StartTrialRequest
 
 DEFAULT_DB_PATH = Path(".court/court.db")
 DEFAULT_STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+# Host header names of this machine, as a browser on it sends them.
+LOOPBACK_HOST_HEADERS = ("localhost", "127.0.0.1", "[::1]")
+
+
+def allowed_hosts_for(bind_host: str) -> list[str] | None:
+    """The Host headers to accept when bound to `bind_host`, or None for any.
+
+    A loopback bind is only reachable from this machine, so a request naming another host is
+    a page that re-pointed its own domain at 127.0.0.1 (DNS rebinding). Any other bind may be
+    reached under names the server can't know, so Host isn't checked there.
+    """
+    if bind_host != "localhost":
+        try:
+            if not ipaddress.ip_address(bind_host).is_loopback:
+                return None
+        except ValueError:
+            return None
+    names = {*LOOPBACK_HOST_HEADERS, f"[{bind_host}]" if ":" in bind_host else bind_host}
+    return sorted(names)
+
 
 _SSE_HEADERS = {
     "Cache-Control": "no-cache",
@@ -80,6 +120,119 @@ class _APIRateLimitMiddleware:
         await self.app(scope, receive, send)
 
 
+TOKEN_ENV = "COURT_TOKEN"
+TOKEN_COOKIE = "court_token"
+TOKEN_PARAM = "token"
+_TOKEN_IN_URL = re.compile(rf"([?&]{TOKEN_PARAM}=)[^&\s]*")
+_NO_TOKEN_PAGE = (
+    "401: this Courtroom needs its access token.\n\n"
+    "Open the URL that `court serve` printed when it started (it ends in ?token=...), "
+    "or send the token as `Authorization: Bearer <token>`.\n"
+)
+
+
+def auth_token_for(bind_host: str) -> str | None:
+    """The access token for a bind address: none on loopback, else `COURT_TOKEN` or a new one."""
+    if allowed_hosts_for(bind_host) is not None:
+        return None
+    return os.environ.get(TOKEN_ENV) or secrets.token_urlsafe(32)
+
+
+def redact_token_in_access_log(record: logging.LogRecord) -> bool:
+    """A logging filter for `uvicorn.access`, which logs the query string of every request."""
+    if isinstance(record.args, tuple):
+        record.args = tuple(
+            _TOKEN_IN_URL.sub(r"\1REDACTED", arg) if isinstance(arg, str) else arg
+            for arg in record.args
+        )
+    return True
+
+
+class _TokenAuthMiddleware:
+    """Requires the access token on every request, as Jupyter does.
+
+    The token is accepted as `Authorization: Bearer <token>` or as the `court_token` cookie.
+    A page load with `?token=<token>` stores that cookie and redirects to the same URL
+    without the token, so the UI's own requests and SSE streams carry it. Without a token,
+    `/api/health` answers only that the server is up, the rest of `/api` answers 401 JSON
+    and a page load gets a plain 401 page.
+    """
+
+    def __init__(self, app: ASGIApp, token: str) -> None:
+        self.app = app
+        self._token = token.encode("utf-8")
+
+    def _matches(self, candidate: str | None) -> bool:
+        return candidate is not None and hmac.compare_digest(candidate.encode("utf-8"), self._token)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        headers = Headers(scope=scope)
+        scheme, _, credentials = headers.get("authorization", "").partition(" ")
+        bearer = credentials.strip() if scheme.lower() == "bearer" else None
+        cookie = cookie_parser(headers.get("cookie", "")).get(TOKEN_COOKIE)
+        if self._matches(bearer) or self._matches(cookie):
+            await self.app(scope, receive, send)
+            return
+
+        path = str(scope.get("path", ""))
+        is_api = path == "/api" or path.startswith("/api/")
+        response: Response
+        if path == "/api/health":
+            response = JSONResponse({"status": "ok"})
+        elif is_api:
+            response = JSONResponse(
+                status_code=401,
+                content={"detail": "Access token required."},
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        else:
+            query = parse_qsl(scope.get("query_string", b"").decode("latin-1"), True)
+            given = [value for name, value in query if name == TOKEN_PARAM]
+            if scope["method"] == "GET" and any(self._matches(value) for value in given):
+                rest = urlencode([(name, value) for name, value in query if name != TOKEN_PARAM])
+                here = "/" + path.lstrip("/")  # never a //host redirect
+                response = RedirectResponse(f"{here}?{rest}" if rest else here, status_code=303)
+                response.set_cookie(
+                    TOKEN_COOKIE, self._token.decode("utf-8"), httponly=True, samesite="strict"
+                )
+            else:
+                response = PlainTextResponse(_NO_TOKEN_PAGE, status_code=401)
+        await response(scope, receive, send)
+
+
+_READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
+
+class _SameOriginMiddleware:
+    """Answers 403 to a state-changing request that a page on another origin sent (CSRF).
+
+    A browser adds `Origin` to every cross-site POST, and sends one without a body or a JSON
+    content type with no preflight. Requests without `Origin`, such as curl's, pass.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http" and scope["method"] not in _READ_METHODS:
+            headers = Headers(scope=scope)
+            origin = headers.get("origin")
+            if origin is not None and (
+                urlsplit(origin).netloc.lower() != headers.get("host", "").lower()
+            ):
+                refusal = JSONResponse(
+                    status_code=403, content={"detail": "Cross-origin request refused."}
+                )
+                await refusal(scope, receive, send)
+                return
+
+        await self.app(scope, receive, send)
+
+
 def _guarded_sse_response(
     client_ip: str,
     limiter: IPRateLimiter,
@@ -118,8 +271,14 @@ def create_app(
     max_requests_per_min: int = 120,
     max_sse_per_ip: int = 3,
     static_dir: Path | None = None,
+    allowed_hosts: Sequence[str] | None = None,
+    auth_token: str | None = None,
 ) -> FastAPI:
-    """Create and configure the Courtroom FastAPI application."""
+    """Create and configure the Courtroom FastAPI application.
+
+    `allowed_hosts` lists the Host headers to serve. Any other gets a 400. None serves all.
+    `auth_token` is required from every caller when set (see `_TokenAuthMiddleware`).
+    """
     app = FastAPI(title="Wonderland Court — Courtroom", version="0.1.0")
     limiter = IPRateLimiter(
         max_requests_per_min=max_requests_per_min,
@@ -138,7 +297,16 @@ def create_app(
     app.state.replay_speed = speed
     app.state.static_dir = resolved_static_dir
 
+    app.add_middleware(_SameOriginMiddleware)
+    if auth_token is not None:
+        # Inside the rate limiter, so guesses at the API token are limited too.
+        app.add_middleware(_TokenAuthMiddleware, token=auth_token)
     app.add_middleware(_APIRateLimitMiddleware, limiter=limiter)
+    if allowed_hosts is not None:
+        # Added last, so it runs first: a rebound request never reaches a route.
+        app.add_middleware(
+            TrustedHostMiddleware, allowed_hosts=list(allowed_hosts), www_redirect=False
+        )
 
     api = APIRouter(prefix="/api")
 
@@ -416,8 +584,29 @@ def run_server(
     speed: float = 4.0,
     db_path: Path | None = None,
 ) -> None:
-    """Start the Courtroom FastAPI server with uvicorn."""
-    app = create_app(db_path=db_path, replay_path=replay, speed=speed)
+    """Start the Courtroom FastAPI server with uvicorn.
+
+    A bind that other machines can reach needs an access token: `COURT_TOKEN`, or a random
+    one. The URL that carries it is printed once, to stderr.
+    """
+    token = auth_token_for(host)
+    app = create_app(
+        db_path=db_path,
+        replay_path=replay,
+        speed=speed,
+        allowed_hosts=allowed_hosts_for(host),
+        auth_token=token,
+    )
+    if token is not None:
+        logging.getLogger("uvicorn.access").addFilter(redact_token_in_access_log)
+        shown = "127.0.0.1" if host in ("0.0.0.0", "::") else host
+        shown = f"[{shown}]" if ":" in shown else shown
+        print(
+            f"The Courtroom is reachable from other machines, so it needs an access token.\n"
+            f"Open: http://{shown}:{port}/?{TOKEN_PARAM}={token}\n"
+            f"For the API, send it as `Authorization: Bearer <token>`.",
+            file=sys.stderr,
+        )
     uvicorn.run(app, host=host, port=port)
 
 
